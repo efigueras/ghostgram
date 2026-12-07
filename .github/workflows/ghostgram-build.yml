@@ -1,0 +1,161 @@
+name: Ghostgram IPA (fake-signed)
+
+# Manual only. Builds release_arm64 with build-system/GGBuildRelease.sh and uploads
+# build-output/ipa/Ghostgram.ipa. The IPA is fake-signed for ph.telegra.Telegraph and is
+# meant to be re-signed at install time (AltKeeper). See SETUP.md.
+#
+# The upstream .github/workflows/build.yml (Telegram's, macos-13) is unrelated and left as is.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 355
+
+    env:
+      GG_BUILD_LOG: /tmp/gg-build-release.log
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode from versions.json
+        run: |
+          set -euo pipefail
+          XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          echo "versions.json pins Xcode $XCODE_VERSION"
+          ls -d /Applications/Xcode*.app || true
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
+          echo "XCODE_VERSION=$XCODE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Free disk space (other Xcodes, Android SDK)
+        run: |
+          set -uo pipefail
+          df -h /
+          for x in /Applications/Xcode*.app; do
+            case "$x" in
+              "/Applications/Xcode_${XCODE_VERSION}.app") ;;
+              *) [ -L "$x" ] || sudo rm -rf "$x" ;;
+            esac
+          done
+          sudo rm -rf "$HOME/Library/Android" /usr/local/share/dotnet /usr/local/lib/node_modules || true
+          df -h /
+
+      - name: Create build-system/ghostgram-configuration.json
+        env:
+          GG_API_ID: ${{ secrets.GG_API_ID }}
+          GG_API_HASH: ${{ secrets.GG_API_HASH }}
+        run: |
+          set -euo pipefail
+          [ -n "$GG_API_ID" ] && [ -n "$GG_API_HASH" ] || { echo "::error::Secrets GG_API_ID / GG_API_HASH are not set"; exit 1; }
+          python3 - <<'EOF'
+          import json, os
+          config = {
+              "bundle_id": "ph.telegra.Telegraph",
+              "api_id": os.environ["GG_API_ID"].strip(),
+              "api_hash": os.environ["GG_API_HASH"].strip(),
+              # TeamIdentifier of every profile in build-system/fake-codesigning/profiles
+              "team_id": "C67CF9S4VU",
+              "app_center_id": "0",
+              "is_internal_build": "false",
+              "is_appstore_build": "false",
+              "appstore_id": "0",
+              "app_specific_url_scheme": "tg",
+              "premium_iap_product_id": "",
+              "enable_siri": False,
+              "enable_icloud": False,
+          }
+          with open("build-system/ghostgram-configuration.json", "w") as f:
+              json.dump(config, f, indent=2)
+          EOF
+          echo "written (keys: $(python3 -c 'import json;print(", ".join(json.load(open("build-system/ghostgram-configuration.json"))))'))"
+
+      - name: Prepare fake codesigning
+        run: |
+          set -euo pipefail
+          rm -rf build-system/ghostgram-codesigning
+          mkdir -p build-system/ghostgram-codesigning
+          cp -R build-system/fake-codesigning/. build-system/ghostgram-codesigning/
+          ls -R build-system/ghostgram-codesigning
+
+          # Make.py does not import certificates; on a Mac the identity is already in the login
+          # keychain. Here SelfSigned.p12 goes into a temp keychain (same as upstream's CI does).
+          python3 build-system/Make/ImportCertificates.py --path build-system/ghostgram-codesigning/certs
+          security find-identity -p codesigning
+
+          # The fake profiles expired on 2026-10-30, and rules_apple's plisttool fails the build on
+          # an expired profile (ENTITLEMENTS_PROFILE_HAS_EXPIRED, regardless of validation mode).
+          # Push ExpirationDate out and re-sign the CMS envelope with the same self-signed identity
+          # (nothing verifies it: Make.py reads profiles with `openssl smime -noverify`).
+          # Only the copies are changed; build-system/fake-codesigning stays as committed.
+          IDENTITY="Apple Distribution: Telegram FZ-LLC (C67CF9S4VU)"
+          NEW_EXPIRY="$(date -u -v+1y +%Y-%m-%dT%H:%M:%SZ)"
+          TMP="$(mktemp -d)"
+          for p in build-system/ghostgram-codesigning/profiles/*.mobileprovision; do
+            security cms -D -i "$p" > "$TMP/profile.plist"
+            old="$(plutil -extract ExpirationDate raw "$TMP/profile.plist")"
+            plutil -replace ExpirationDate -date "$NEW_EXPIRY" "$TMP/profile.plist"
+            plutil -remove DER-Encoded-Profile "$TMP/profile.plist" 2>/dev/null || true
+            security cms -S -k temp.keychain -N "$IDENTITY" -i "$TMP/profile.plist" -o "$p"
+            security cms -D -i "$p" > "$TMP/check.plist"
+            echo "$(basename "$p"): ExpirationDate $old -> $(plutil -extract ExpirationDate raw "$TMP/check.plist")"
+          done
+          rm -rf "$TMP"
+
+      - name: Restore Bazel disk cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: gg-bazel-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gg-bazel-${{ github.sha }}-
+            gg-bazel-
+
+      - name: Build (GGBuildRelease.sh)
+        id: build
+        # Leaves ~45 min of the job's 355 for saving the cache and uploading, so a slow build
+        # still saves its progress instead of being killed by the job timeout.
+        timeout-minutes: 310
+        run: |
+          df -h /
+          status=0
+          build-system/GGBuildRelease.sh 1 || status=$?
+          df -h /
+          exit $status
+
+      - name: Save Bazel disk cache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: gg-bazel-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram-ipa
+          path: build-output/ipa/Ghostgram.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gg-build-release-log
+          path: /tmp/gg-build-release.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Remove temp keychain
+        if: always()
+        run: security delete-keychain temp.keychain 2>/dev/null || true
